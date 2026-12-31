@@ -243,6 +243,24 @@ public class SpeedHook extends XposedModule {
                         });
             }
 
+            // start() rebuilds the per-operation counters from the policy fields right before
+            // it posts the first request, so it has to be re-applied here as well. This also
+            // covers builds where updateDownloadByteBudget() is inlined into start().
+            if (spec.start != null) {
+                hook(spec.start)
+                        .setExceptionMode(ExceptionMode.PROTECTIVE)
+                        .intercept(chain -> {
+                            Object result = chain.proceed();
+                            Object operation = chain.getThisObject();
+                            String level = getSpeedLevel(packageName, classLoader);
+                            if (!BOOST_NONE.equals(level)) {
+                                applyGenericBoostWithLevel(operation, level, classLoader, spec);
+                                applyGenericByteBudget(operation, level, spec);
+                            }
+                            return result;
+                        });
+            }
+
             log(Log.INFO, TAG, "Hooked " + packageName + " via DexKit: " + spec.className);
         } catch (Throwable t) {
             log(Log.ERROR, TAG, "Cannot install DexKit hooks for " + packageName, t);
@@ -250,20 +268,23 @@ public class SpeedHook extends XposedModule {
     }
 
     private void applyGenericBoost(Object operation, String packageName, ClassLoader classLoader, GenericHookFinder.HookSpec spec) {
-        String level = getSpeedLevel(packageName, classLoader);
+        applyGenericBoostWithLevel(operation, getSpeedLevel(packageName, classLoader), classLoader, spec);
+    }
+
+    private void applyGenericBoostWithLevel(Object operation, String level, ClassLoader classLoader, GenericHookFinder.HookSpec spec) {
         int chunkSize = chunkSize(level);
         int requests = maxRequests(level);
         long maxFileSize = getDefaultMaxFileSize(classLoader);
 
         for (Field field : spec.updateParamsIntFields) {
             try {
-                int value = field.getInt(operation);
+                int value = readNumericField(field, operation);
                 if (isChunkSize(value)) {
-                    field.setInt(operation, chunkSize);
+                    writeNumericField(field, operation, chunkSize);
                 } else if (isRequestCount(value)) {
-                    field.setInt(operation, requests);
+                    writeNumericField(field, operation, requests);
                 } else if (isMaxCdnParts(value)) {
-                    field.setInt(operation, (int) (maxFileSize / chunkSize));
+                    writeNumericField(field, operation, (int) (maxFileSize / chunkSize));
                 }
             } catch (Throwable t) {
                 log(Log.DEBUG, TAG, "Cannot adjust " + field.getName(), t);
@@ -286,6 +307,10 @@ public class SpeedHook extends XposedModule {
         if (BOOST_NONE.equals(level)) {
             return;
         }
+        applyGenericByteBudget(operation, level, spec);
+    }
+
+    private void applyGenericByteBudget(Object operation, String level, GenericHookFinder.HookSpec spec) {
         int requests = maxRequests(level);
         for (Field field : spec.updateByteBudgetBooleanFields) {
             try {
@@ -302,7 +327,7 @@ public class SpeedHook extends XposedModule {
         int best = Integer.MIN_VALUE;
         for (Field field : spec.updateByteBudgetIntFields) {
             try {
-                int value = field.getInt(operation);
+                int value = readNumericField(field, operation);
                 if (value >= best) {
                     best = value;
                     target = field;
@@ -313,7 +338,7 @@ public class SpeedHook extends XposedModule {
         }
         if (target != null && best >= 4) {
             try {
-                target.setInt(operation, requests);
+                writeNumericField(target, operation, requests);
             } catch (Throwable t) {
                 log(Log.DEBUG, TAG, "Cannot set " + target.getName(), t);
             }
@@ -330,6 +355,39 @@ public class SpeedHook extends XposedModule {
 
     private boolean isMaxCdnParts(int value) {
         return value > 1000 && !isChunkSize(value);
+    }
+
+    /**
+     * Telegram may change the numeric type of the fields it tunes (13.4+ narrowed the
+     * request counters from int to byte), so read and write by the field's runtime type.
+     */
+    private static int readNumericField(Field field, Object target) throws IllegalAccessException {
+        Class<?> type = field.getType();
+        if (type == int.class) {
+            return field.getInt(target);
+        } else if (type == byte.class) {
+            return field.getByte(target);
+        } else if (type == short.class) {
+            return field.getShort(target);
+        } else if (type == long.class) {
+            return (int) field.getLong(target);
+        }
+        throw new IllegalAccessException("Unsupported numeric field type: " + type.getName());
+    }
+
+    private static void writeNumericField(Field field, Object target, int value) throws IllegalAccessException {
+        Class<?> type = field.getType();
+        if (type == int.class) {
+            field.setInt(target, value);
+        } else if (type == byte.class) {
+            field.setByte(target, (byte) value);
+        } else if (type == short.class) {
+            field.setShort(target, (short) value);
+        } else if (type == long.class) {
+            field.setLong(target, value);
+        } else {
+            throw new IllegalAccessException("Unsupported numeric field type: " + type.getName());
+        }
     }
 
     private boolean tryHook(HookProfile profile, String packageName, ClassLoader classLoader) {

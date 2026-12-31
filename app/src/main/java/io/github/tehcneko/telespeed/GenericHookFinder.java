@@ -14,10 +14,12 @@ import org.luckypray.dexkit.result.FieldUsingType;
 import org.luckypray.dexkit.result.MethodData;
 import org.luckypray.dexkit.result.MethodDataList;
 import org.luckypray.dexkit.result.UsingFieldData;
+import org.luckypray.dexkit.result.UsingNumberData;
 
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
@@ -98,8 +100,8 @@ final class GenericHookFinder {
                     return;
                 }
 
-                MethodData updateParams = findUpdateParams(classData, start);
                 MethodData updateByteBudget = findUpdateByteBudget(classData, start);
+                MethodData updateParams = findUpdateParams(classData, start, updateByteBudget);
                 if (updateParams == null) {
                     callback.onNotFound("updateParams not found in " + classData.getName());
                     return;
@@ -115,10 +117,24 @@ final class GenericHookFinder {
     }
 
     private static ClassData findTargetClass(DexKitBridge bridge) {
+        // Telegram 13.4+ moved FileLoadOperation out of org.telegram.messenger into the
+        // default package, which searchPackages cannot reach. Try the known package first
+        // (fast and precise), then fall back to an unbounded scan of every class.
+        ClassData best = searchTargetClass(bridge, Collections.singletonList("org.telegram.messenger"));
+        if (best == null) {
+            best = searchTargetClass(bridge, null);
+        }
+        return best;
+    }
+
+    private static ClassData searchTargetClass(DexKitBridge bridge, List<String> packages) {
         for (String anchor : ANCHORS) {
-            ClassDataList classes = bridge.findClass(FindClass.create()
-                    .searchPackages(Collections.singletonList("org.telegram.messenger"))
-                    .matcher(ClassMatcher.create().usingStrings(Collections.singletonList(anchor))));
+            var query = FindClass.create()
+                    .matcher(ClassMatcher.create().usingStrings(Collections.singletonList(anchor)));
+            if (packages != null) {
+                query.searchPackages(packages);
+            }
+            ClassDataList classes = bridge.findClass(query);
 
             ClassData best = null;
             for (ClassData candidate : classes) {
@@ -159,23 +175,75 @@ final class GenericHookFinder {
         return null;
     }
 
-    private static MethodData findUpdateParams(ClassData classData, MethodData start) {
-        List<MethodData> candidates = new ArrayList<>();
+    /**
+     * Finds the method that applies the reference chunk-size/request-count policy.
+     *
+     * <p>Selecting by how many fields the method writes is brittle: the number and the types of
+     * those fields changed in every recent Telegram release (13.2 wrote six ints, 13.5 writes
+     * one int plus two bytes). The chunk-size constants are far more stable, so the method is
+     * chosen by the numeric literals it loads and the field count is only a tie-breaker.</p>
+     */
+    private static MethodData findUpdateParams(ClassData classData, MethodData start, MethodData byteBudget) {
+        MethodData best = null;
+        long bestScore = Long.MIN_VALUE;
         for (MethodData method : classData.getMethods()) {
             if (method.getParamCount() != 0
                     || !"void".equals(method.getReturnTypeName())
                     || !method.isMethod()) {
                 continue;
             }
-            int writtenInts = writtenFields(method, "int").size();
-            int writtenBooleans = writtenFields(method, "boolean").size();
-            if (writtenInts >= 4 && writtenBooleans == 0) {
-                candidates.add(method);
+            if (isSameMethod(method, start) || isSameMethod(method, byteBudget)) {
+                continue;
+            }
+            // The chunk-size policy only sets counters. A gate flag would mean this is the
+            // byte-budget method instead, which must not be picked here.
+            if (!writtenFields(method, "boolean").isEmpty()) {
+                continue;
+            }
+            List<FieldData> numeric = writtenFields(method, "int", "byte", "short");
+            if (numeric.size() < 2) {
+                continue;
+            }
+            long score = countChunkConstants(method) * 10L + numeric.size();
+            if (score > bestScore) {
+                bestScore = score;
+                best = method;
             }
         }
-        return preferInvokedBy(start, candidates);
+        return best;
     }
 
+    /**
+     * Counts the literals that only the chunk-size policy loads: 512 KiB and 1 MiB, plus the
+     * default 128 KiB that also appears elsewhere.
+     */
+    private static int countChunkConstants(MethodData method) {
+        int hits = 0;
+        for (UsingNumberData number : method.getUsingNumbers()) {
+            int value;
+            try {
+                // Long literals cannot be read as an int; they are never chunk sizes here.
+                if (number.getBitWidth() > 32) {
+                    continue;
+                }
+                value = number.intValue();
+            } catch (Throwable t) {
+                continue;
+            }
+            if (value == 1024 * 512 || value == 1024 * 1024) {
+                hits += 2;
+            } else if (value == 1024 * 128) {
+                hits += 1;
+            }
+        }
+        return hits;
+    }
+
+    /**
+     * Finds the byte-budget method. It is the only no-arg method that flips a boolean gate and
+     * recomputes a request count in the same body, and {@code start()} calls it right after
+     * picking the chunk size.
+     */
     private static MethodData findUpdateByteBudget(ClassData classData, MethodData start) {
         List<MethodData> candidates = new ArrayList<>();
         for (MethodData method : classData.getMethods()) {
@@ -184,13 +252,20 @@ final class GenericHookFinder {
                     || !method.isMethod()) {
                 continue;
             }
-            int writtenInts = writtenFields(method, "int").size();
+            if (isSameMethod(method, start)) {
+                continue;
+            }
+            int writtenInts = writtenFields(method, "int", "byte", "short").size();
             int writtenBooleans = writtenFields(method, "boolean").size();
             if (writtenInts >= 1 && writtenBooleans == 1) {
                 candidates.add(method);
             }
         }
         return preferInvokedBy(start, candidates);
+    }
+
+    private static boolean isSameMethod(MethodData method, MethodData other) {
+        return other != null && method.getDescriptor().equals(other.getDescriptor());
     }
 
     private static MethodData preferInvokedBy(MethodData start, List<MethodData> candidates) {
@@ -221,7 +296,8 @@ final class GenericHookFinder {
         return false;
     }
 
-    private static List<FieldData> writtenFields(MethodData method, String typeName) {
+    private static List<FieldData> writtenFields(MethodData method, String... typeNames) {
+        Set<String> types = new HashSet<>(Arrays.asList(typeNames));
         List<FieldData> fields = new ArrayList<>();
         Set<String> seen = new HashSet<>();
         for (UsingFieldData usingField : method.getUsingFields()) {
@@ -229,7 +305,7 @@ final class GenericHookFinder {
                 continue;
             }
             FieldData field = usingField.getField();
-            if (typeName.equals(field.getTypeName()) && seen.add(field.getDescriptor())) {
+            if (types.contains(field.getTypeName()) && seen.add(field.getDescriptor())) {
                 fields.add(field);
             }
         }
@@ -245,13 +321,14 @@ final class GenericHookFinder {
         Method updateParamsMethod = updateParams == null ? null : updateParams.getMethodInstance(classLoader);
         Method updateByteBudgetMethod = updateByteBudget == null ? null : updateByteBudget.getMethodInstance(classLoader);
 
-        List<FieldData> paramFieldData = writtenFields(updateParams, "int");
+        // Telegram 13.4+ stores the request counters as byte; keep every small integer type.
+        List<FieldData> paramFieldData = writtenFields(updateParams, "int", "byte", "short");
         List<FieldData> byteBooleanFieldData = updateByteBudget == null
                 ? Collections.emptyList()
                 : writtenFields(updateByteBudget, "boolean");
         List<FieldData> byteIntFieldData = updateByteBudget == null
                 ? Collections.emptyList()
-                : writtenFields(updateByteBudget, "int");
+                : writtenFields(updateByteBudget, "int", "byte", "short");
 
         // currentMaxDownloadRequests is written by both updateDownloadByteBudget and start;
         // downloadConnectionsCount is only written by updateDownloadByteBudget. Prefer the
